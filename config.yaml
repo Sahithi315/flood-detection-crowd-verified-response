@@ -1,0 +1,84 @@
+project:
+  name: "Krishna Basin Post-Flood Impact & Crowd-Intelligence Framework"
+  event: "August 2019 Krishna Basin Floods"
+  state: "Karnataka"
+  district: "Belagavi"
+  taluks: ["Chikodi", "Athani", "Raibag"]
+
+crs:
+  storage: "EPSG:4326"
+  metric: "EPSG:32643"  # UTM Zone 43N for Belagavi/Karnataka area & distance calculations
+
+aoi:
+  # Bounding box covering Chikodi, Raibag, and Athani taluks along the Krishna River
+  # Easy to adjust or shrink if download sizes are too large
+  bbox:
+    min_lon: 74.35
+    min_lat: 16.32
+    max_lon: 75.35
+    max_lat: 16.90
+  # Core river corridor fallback (smaller) if full 3-taluk download is too heavy
+  corridor_bbox:
+    min_lon: 74.50
+    min_lat: 16.40
+    max_lon: 75.20
+    max_lat: 16.80
+
+sentinel1:
+  collection: "COPERNICUS/S1_GRD"
+  instrument_mode: "IW"
+  polarizations: ["VV", "VH"]
+  pre_flood_window:
+    start: "2019-07-01"
+    end: "2019-07-31"
+  during_flood_window:
+    # Peak flooding was Aug 5-12, 2019; actual S1 GEE query showed no acquisitions on Aug 5-12
+    # for orbit rel=63 (2019-08-14 is rel=136 with no July match). Widened to Aug 1-22 to capture
+    # orbit-matched DESCENDING rel=63 scenes (2019-08-03 / 2019-08-21) paired with 2019-07-28.
+    start: "2019-08-01"
+    end: "2019-08-22"
+  # Thresholding & cleaning parameters (UN-SPIDER inspired)
+  speckle_filter_radius_px: 2
+  use_otsu: true
+  fallback_vv_diff_db: -2.0
+  fallback_vh_diff_db: -2.0
+  max_slope_deg: 5.0
+  jrc_permanent_water_occurrence_pct: 80
+  min_mapping_unit_m2: 10000  # 1 hectare (approx 100 Sentinel-1 10m pixels)
+  simplify_tolerance_deg: 0.0003  # ~33m for lite GeoJSON
+
+exposure:
+  grid_cell_size_m: 500
+  road_buffer_m: 15
+  building_buffer_m: 5
+  weights:
+    population: 0.35
+    buildings: 0.25
+    critical_infra: 0.25
+    flood_confidence: 0.15
+
+crowd_intelligence:
+  dedup:
+    spatial_radius_m: 100.0
+    temporal_window_hours: 12.0
+    text_similarity_threshold: 0.55
+  verification:
+    flood_proximity_m: 500.0
+    corroboration_radius_m: 500.0
+    max_slope_deg: 15.0
+    min_verified_score: 0.65
+    min_pending_score: 0.35
+  priority_weights:
+    category_severity: 0.25
+    people_count: 0.15
+    reliability: 0.20
+    flood_confidence: 0.15
+    exposure_score: 0.10
+    vulnerability: 0.10
+    age_recency: 0.05
+  category_severity:
+    rescue: 1.0
+    medical: 0.90
+    food_water: 0.70
+    shelter: 0.65
+    road_block: 0.50

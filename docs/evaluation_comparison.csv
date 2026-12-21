@@ -1,0 +1,6 @@
+strategy,P@5,P@10,P@20,NDCG@10
+Satellite-only,0.4,0.3,0.35,0.303
+Crowd-only,1.0,1.0,0.95,1.0
+Fused (Full),1.0,0.7,0.65,0.801
+Ablation: No Reliability,1.0,0.9,0.7,0.931
+Ablation: No Vulnerability,1.0,0.8,0.7,0.87

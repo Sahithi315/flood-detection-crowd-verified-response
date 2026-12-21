@@ -1,0 +1,11 @@
+{
+"type": "FeatureCollection",
+"name": "affected_buildings",
+"crs": { "type": "name", "properties": { "name": "urn:ogc:def:crs:OGC:1.3:CRS84" } },
+"features": [
+{ "type": "Feature", "properties": { "source": "google_open_buildings", "confidence_mean": 0.436, "uncertainty_class": "low_confidence" }, "geometry": { "type": "Polygon", "coordinates": [ [ [ 74.929400446680745, 16.332502434400286 ], [ 74.929307951959657, 16.332507081340175 ], [ 74.929305097734073, 16.332455192385464 ], [ 74.929397681651267, 16.332450551912604 ], [ 74.929400446680745, 16.332502434400286 ] ] ] } },
+{ "type": "Feature", "properties": { "source": "google_open_buildings", "confidence_mean": 0.436, "uncertainty_class": "low_confidence" }, "geometry": { "type": "Polygon", "coordinates": [ [ [ 74.929394559843729, 16.332351509253929 ], [ 74.929300013644607, 16.332358980381738 ], [ 74.929290380632565, 16.33224503582219 ], [ 74.929384926837272, 16.332237564665721 ], [ 74.929394559843729, 16.332351509253929 ] ] ] } },
+{ "type": "Feature", "properties": { "source": "google_open_buildings", "confidence_mean": 0.436, "uncertainty_class": "low_confidence" }, "geometry": { "type": "Polygon", "coordinates": [ [ [ 74.929448611702753, 16.332580264905484 ], [ 74.929451733509254, 16.332618968755167 ], [ 74.929392419175699, 16.332623403363975 ], [ 74.929389297368076, 16.332584699520517 ], [ 74.929448611702753, 16.332580264905484 ] ] ] } },
+{ "type": "Feature", "properties": { "source": "google_open_buildings", "confidence_mean": 0.436, "uncertainty_class": "low_confidence" }, "geometry": { "type": "Polygon", "coordinates": [ [ [ 74.929430951196352, 16.332448859432695 ], [ 74.929305097734073, 16.332455192385464 ], [ 74.929299835255506, 16.332357743152926 ], [ 74.929425688721821, 16.332351322715787 ], [ 74.929430951196352, 16.332448859432695 ] ] ] } }
+]
+}

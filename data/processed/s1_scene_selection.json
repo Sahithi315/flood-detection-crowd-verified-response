@@ -1,0 +1,126 @@
+{
+  "aoi_bbox": [
+    74.35,
+    16.32,
+    75.35,
+    16.9
+  ],
+  "use_corridor": false,
+  "pre_candidates": [
+    {
+      "id": "COPERNICUS/S1_GRD/S1A_IW_GRDH_1SDV_20190704T004701_20190704T004726_027960_032835_3C99",
+      "date": "2019-07-04 00:47:01 UTC",
+      "time_start_ms": 1562201221000,
+      "orbit_pass": "DESCENDING",
+      "relative_orbit": 63
+    },
+    {
+      "id": "COPERNICUS/S1_GRD/S1A_IW_GRDH_1SDV_20190704T004726_20190704T004751_027960_032835_7E54",
+      "date": "2019-07-04 00:47:26 UTC",
+      "time_start_ms": 1562201246000,
+      "orbit_pass": "DESCENDING",
+      "relative_orbit": 63
+    },
+    {
+      "id": "COPERNICUS/S1_GRD/S1A_IW_GRDH_1SDV_20190716T004702_20190716T004727_028135_032D81_8973",
+      "date": "2019-07-16 00:47:02 UTC",
+      "time_start_ms": 1563238022000,
+      "orbit_pass": "DESCENDING",
+      "relative_orbit": 63
+    },
+    {
+      "id": "COPERNICUS/S1_GRD/S1A_IW_GRDH_1SDV_20190716T004727_20190716T004752_028135_032D81_FE29",
+      "date": "2019-07-16 00:47:27 UTC",
+      "time_start_ms": 1563238047000,
+      "orbit_pass": "DESCENDING",
+      "relative_orbit": 63
+    },
+    {
+      "id": "COPERNICUS/S1_GRD/S1A_IW_GRDH_1SDV_20190728T004703_20190728T004728_028310_0332D8_39A0",
+      "date": "2019-07-28 00:47:03 UTC",
+      "time_start_ms": 1564274823000,
+      "orbit_pass": "DESCENDING",
+      "relative_orbit": 63
+    },
+    {
+      "id": "COPERNICUS/S1_GRD/S1A_IW_GRDH_1SDV_20190728T004728_20190728T004753_028310_0332D8_B993",
+      "date": "2019-07-28 00:47:28 UTC",
+      "time_start_ms": 1564274848000,
+      "orbit_pass": "DESCENDING",
+      "relative_orbit": 63
+    },
+    {
+      "id": "COPERNICUS/S1_GRD/S1B_IW_GRDH_1SDV_20190710T004620_20190710T004645_017064_0201B3_59C6",
+      "date": "2019-07-10 00:46:20 UTC",
+      "time_start_ms": 1562719580000,
+      "orbit_pass": "DESCENDING",
+      "relative_orbit": 63
+    },
+    {
+      "id": "COPERNICUS/S1_GRD/S1B_IW_GRDH_1SDV_20190710T004645_20190710T004710_017064_0201B3_4F42",
+      "date": "2019-07-10 00:46:45 UTC",
+      "time_start_ms": 1562719605000,
+      "orbit_pass": "DESCENDING",
+      "relative_orbit": 63
+    },
+    {
+      "id": "COPERNICUS/S1_GRD/S1B_IW_GRDH_1SDV_20190722T004621_20190722T004646_017239_0206CA_E93E",
+      "date": "2019-07-22 00:46:21 UTC",
+      "time_start_ms": 1563756381000,
+      "orbit_pass": "DESCENDING",
+      "relative_orbit": 63
+    },
+    {
+      "id": "COPERNICUS/S1_GRD/S1B_IW_GRDH_1SDV_20190722T004646_20190722T004711_017239_0206CA_9555",
+      "date": "2019-07-22 00:46:46 UTC",
+      "time_start_ms": 1563756406000,
+      "orbit_pass": "DESCENDING",
+      "relative_orbit": 63
+    }
+  ],
+  "during_candidates": [
+    {
+      "id": "COPERNICUS/S1_GRD/S1A_IW_GRDH_1SDV_20190814T005504_20190814T005541_028558_033ACE_D9C1",
+      "date": "2019-08-14 00:55:04 UTC",
+      "time_start_ms": 1565744104000,
+      "orbit_pass": "DESCENDING",
+      "relative_orbit": 136
+    },
+    {
+      "id": "COPERNICUS/S1_GRD/S1A_IW_GRDH_1SDV_20190821T004714_20190821T004739_028660_033E51_9478",
+      "date": "2019-08-21 00:47:14 UTC",
+      "time_start_ms": 1566348434000,
+      "orbit_pass": "DESCENDING",
+      "relative_orbit": 63
+    },
+    {
+      "id": "COPERNICUS/S1_GRD/S1A_IW_GRDH_1SDV_20190821T004739_20190821T004804_028660_033E51_1969",
+      "date": "2019-08-21 00:47:39 UTC",
+      "time_start_ms": 1566348459000,
+      "orbit_pass": "DESCENDING",
+      "relative_orbit": 63
+    },
+    {
+      "id": "COPERNICUS/S1_GRD/S1B_IW_GRDH_1SDV_20190803T004644_20190803T004709_017414_020C08_58A5",
+      "date": "2019-08-03 00:46:44 UTC",
+      "time_start_ms": 1564793204000,
+      "orbit_pass": "DESCENDING",
+      "relative_orbit": 63
+    }
+  ],
+  "selected": {
+    "orbit_pass": "DESCENDING",
+    "relative_orbit": 63,
+    "pre_flood_date": "2019-07-28",
+    "pre_flood_scene_ids": [
+      "COPERNICUS/S1_GRD/S1A_IW_GRDH_1SDV_20190728T004703_20190728T004728_028310_0332D8_39A0",
+      "COPERNICUS/S1_GRD/S1A_IW_GRDH_1SDV_20190728T004728_20190728T004753_028310_0332D8_B993"
+    ],
+    "during_flood_date": "2019-08-21",
+    "during_flood_scene_ids": [
+      "COPERNICUS/S1_GRD/S1A_IW_GRDH_1SDV_20190821T004714_20190821T004739_028660_033E51_9478",
+      "COPERNICUS/S1_GRD/S1A_IW_GRDH_1SDV_20190821T004739_20190821T004804_028660_033E51_1969"
+    ],
+    "rationale": "Selected DESCENDING relative orbit 63 because both pre-flood (2019-07-28) and peak-flood (2019-08-21) acquisitions share identical viewing geometry (same orbit direction & relative orbit), minimizing incidence-angle bias."
+  }
+}

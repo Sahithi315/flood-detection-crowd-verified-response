@@ -1,0 +1,9 @@
+{
+  "name": "Krishna Flood Response",
+  "short_name": "FloodHelp",
+  "start_url": "/",
+  "display": "standalone",
+  "background_color": "#f8fafc",
+  "theme_color": "#0f4c81",
+  "description": "Post-flood geospatial & crowd-intelligence emergency coordination (Belagavi, Karnataka)"
+}

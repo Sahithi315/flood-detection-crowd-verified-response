@@ -1,0 +1,11 @@
+{
+  "vv_threshold_db": -1.0,
+  "vh_threshold_db": -1.0,
+  "speckle_kernel_px": 5,
+  "jrc_permanent_water_pct": 80,
+  "max_slope_deg": 5.0,
+  "min_mapping_unit_m2": 10000,
+  "flood_polygon_count": 325,
+  "total_flooded_area_km2": 13.217,
+  "mean_confidence": 0.458
+}
