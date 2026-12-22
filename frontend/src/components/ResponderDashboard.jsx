@@ -247,6 +247,35 @@ export default function ResponderDashboard({ apiBase, liteMode }) {
             <Navigation size={16} /> Route ({routeLine.type}): <b>{routeLine.distance_km} km</b>
           </div>
         )}
+        {summary?.taluk_summary?.length > 0 && (
+          <div className="taluk-table-card" style={{ marginTop: '0.75rem', background: '#fff', padding: '0.75rem', borderRadius: '8px', border: '1px solid #e2e8f0', overflowX: 'auto' }}>
+            <h4 style={{ margin: '0 0 0.5rem 0', fontSize: '0.9rem' }}>Per-Taluk Flood Impact Summary (Karnataka)</h4>
+            <table style={{ width: '100%', borderCollapse: 'collapse', fontSize: '0.8rem' }}>
+              <thead>
+                <tr style={{ borderBottom: '1px solid #cbd5e1', textAlign: 'left' }}>
+                  <th style={{ padding: '4px 6px' }}>Taluk</th>
+                  <th style={{ padding: '4px 6px', textAlign: 'right' }}>Flooded (km²)</th>
+                  <th style={{ padding: '4px 6px', textAlign: 'right' }}>Buildings</th>
+                  <th style={{ padding: '4px 6px', textAlign: 'right' }}>Roads (km)</th>
+                  <th style={{ padding: '4px 6px', textAlign: 'right' }}>Exposed Pop</th>
+                  <th style={{ padding: '4px 6px', textAlign: 'right' }}>Hosp / Shel</th>
+                </tr>
+              </thead>
+              <tbody>
+                {summary.taluk_summary.map((row) => (
+                  <tr key={row.taluk} style={{ borderBottom: '1px solid #f1f5f9' }}>
+                    <td style={{ padding: '4px 6px', fontWeight: 600 }}>{row.taluk}</td>
+                    <td style={{ padding: '4px 6px', textAlign: 'right' }}>{row.flooded_area_km2}</td>
+                    <td style={{ padding: '4px 6px', textAlign: 'right' }}>{row.affected_buildings}</td>
+                    <td style={{ padding: '4px 6px', textAlign: 'right' }}>{row.flooded_road_km}</td>
+                    <td style={{ padding: '4px 6px', textAlign: 'right' }}>{row.exposed_population}</td>
+                    <td style={{ padding: '4px 6px', textAlign: 'right' }}>{row.hospitals_in_flood_zone} / {row.shelters_in_flood_zone}</td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        )}
       </div>
 
       <div className="side-column">

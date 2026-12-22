@@ -136,8 +136,78 @@ def run_validation(val_file: Path | None = None, buffer_m: float = 1500.0) -> Di
     }
 
 
+def run_hobli_rainfall_check(rain_csv: Path | None = None) -> Dict[str, Any]:
+    """
+    Plausibility check: Spearman rank correlation between local hobli rainfall departure (%)
+    and SAR-detected flooded area (km2) per hobli.
+    Explicitly notes that downstream river-driven (fluvial) flooding (e.g., Telsang hobli in Athani)
+    is governed by upstream reservoir/river discharge rather than local rainfall.
+    """
+    cfg = load_config()
+    dirs = get_data_dirs()
+    rain_path = rain_csv or (dirs["validation"] / "hobli_rainfall_2019.csv")
+    flood_path = dirs["processed"] / "flood_extent.geojson"
+    if not rain_path.exists() or not flood_path.exists():
+        raise FileNotFoundError("Missing hobli rainfall CSV or flood_extent.geojson")
+
+    rain_df = pd.read_csv(rain_path)
+    is_placeholder = bool(
+        "data_status" in rain_df.columns
+        and rain_df["data_status"].astype(str).str.contains("PLACEHOLDER", case=False).any()
+    )
+
+    flood_gdf = gpd.read_file(flood_path)
+    if not flood_gdf.empty and "hobli" in flood_gdf.columns:
+        flood_utm = flood_gdf.to_crs(cfg["crs"]["metric"])
+        flood_utm["area_km2"] = flood_utm.geometry.area / 1e6
+        hobli_flood = flood_utm.groupby(["taluk", "hobli"])["area_km2"].sum().reset_index()
+    else:
+        hobli_flood = pd.DataFrame(columns=["taluk", "hobli", "area_km2"])
+
+    merged = rain_df.merge(hobli_flood, on=["taluk", "hobli"], how="left")
+    merged["flooded_area_km2"] = merged["area_km2"].fillna(0.0).round(3)
+
+    rho_val = None
+    p_val = None
+    if len(merged) >= 3 and merged["rainfall_departure_pct"].nunique() > 1 and merged["flooded_area_km2"].nunique() > 1:
+        rho, p = spearmanr(merged["rainfall_departure_pct"], merged["flooded_area_km2"])
+        if np.isfinite(rho):
+            rho_val = round(float(rho), 4)
+            p_val = round(float(p), 4)
+
+    banner = (
+        "> **WARNING: PLACEHOLDER RAINFALL DATA USED** — Replace `PLACEHOLDER` rows in "
+        "`data/validation/hobli_rainfall_2019.csv` with official KSNDMC values.\n\n"
+        if is_placeholder
+        else ""
+    )
+    lines = [
+        "# Hobli Rainfall Departure vs. Flooded Area Plausibility Check\n",
+        banner,
+        f"- **Hoblis Evaluated**: {len(merged)}",
+        f"- **Spearman Rank Correlation (Rainfall Departure % vs. Flooded km2)**: `{rho_val}` (p = `{p_val}`)",
+        "- **Hydrological Caveat**: River-driven (fluvial) inundation in downstream hoblis such as **Telsang** (Athani) "
+        "is driven by upstream Krishna/Koyna/Almatti river discharge rather than local rainfall; therefore, a weak or "
+        "non-significant local rainfall correlation is hydrologically expected and reported transparently.\n",
+        "| Taluk | Hobli | Normal (mm) | Actual (mm) | Departure (%) | Flooded Area (km2) | Status |",
+        "|---|---|---:|---:|---:|---:|---|",
+    ]
+    for _, r in merged.iterrows():
+        lines.append(
+            f"| {r['taluk']} | {r['hobli']} | {r['normal_rain_mm']} | {r['actual_rain_mm']} | "
+            f"{r['rainfall_departure_pct']} | {r['flooded_area_km2']:.3f} | {r.get('data_status', 'USER')} |"
+        )
+    out_md = dirs["docs"] / "hobli_rainfall_plausibility.md"
+    out_md.write_text("\n".join(lines), encoding="utf-8")
+    print(f"[VALIDATE-HOBLI] Spearman rho={rho_val} (p={p_val}) -> {out_md}")
+    return {"is_placeholder": is_placeholder, "hoblis": len(merged), "spearman_rho": rho_val, "p_value": p_val}
+
+
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description="Validate SAR flood & exposure against KSNDMC records.")
     parser.add_argument("--file", type=Path, default=None, help="Path to KSNDMC CSV or GeoJSON.")
+    parser.add_argument("--hobli-rain", type=Path, default=None, help="Optional hobli rainfall CSV.")
     args = parser.parse_args()
     run_validation(args.file)
+    if (args.hobli_rain or (get_data_dirs()["validation"] / "hobli_rainfall_2019.csv")).exists():
+        run_hobli_rainfall_check(args.hobli_rain)

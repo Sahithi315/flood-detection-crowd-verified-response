@@ -16,11 +16,14 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
 import geopandas as gpd
+import numpy as np
 import osmnx as ox
 import pandas as pd
 import requests
+import time
 from shapely.geometry import box, mapping
 
+from gis.boundaries import assign_taluk_and_hobli, load_taluk_boundaries
 from gis.config import ROOT_DIR, get_aoi_polygon, get_data_dirs, get_gee_project, load_config
 
 
@@ -68,30 +71,46 @@ def check_copernicus_ems(out_path: Path) -> Dict[str, Any]:
     return result
 
 
-def download_osm_layers(cfg: Dict[str, Any], raw_dir: Path, use_corridor: bool = False) -> None:
-    """Download OSM roads, buildings, hospitals/clinics, and proxy shelters (schools/community halls)."""
-    aoi_poly = get_aoi_polygon(cfg, use_corridor=use_corridor)
-    minx, miny, maxx, maxy = aoi_poly.bounds
-    bbox_tuple = (minx, miny, maxx, maxy)  # osmnx 2.0 uses (left, bottom, right, top)
+def download_osm_layers(cfg: Dict[str, Any], raw_dir: Path, use_corridor: bool = False, refresh_buildings: bool = False) -> None:
+    """Download OSM roads, buildings, hospitals/clinics, and proxy shelters clipped to Karnataka taluks."""
+    taluks_gdf = load_taluk_boundaries(raw_dir)
+    taluk_union = taluks_gdf.union_all()
+    minx, miny, maxx, maxy = taluks_gdf.total_bounds
+    bbox_tuple = (float(minx), float(miny), float(maxx), float(maxy))  # osmnx 2.0 uses (left, bottom, right, top)
 
     ox.settings.use_cache = True
     ox.settings.log_console = False
     ox.settings.requests_timeout = 180
 
-    def _features_tiled(tags: Dict[str, Any], nx: int = 2, ny: int = 2) -> gpd.GeoDataFrame:
+    def _features_tiled(tags: Dict[str, Any], nx: int = 4, ny: int = 4) -> gpd.GeoDataFrame:
         xs = [minx + (maxx - minx) * i / nx for i in range(nx + 1)]
         ys = [miny + (maxy - miny) * j / ny for j in range(ny + 1)]
         parts = []
+        failed_tiles = []
         for i in range(nx):
             for j in range(ny):
-                tb = (xs[i], ys[j], xs[i + 1], ys[j + 1])
-                try:
-                    gdf_part = ox.features_from_bbox(bbox=tb, tags=tags)
-                    if not gdf_part.empty:
-                        parts.append(gdf_part.reset_index())
-                except Exception as sub_exc:
-                    if "InsufficientResponseError" not in str(type(sub_exc)):
-                        print(f"[OSM] Tile ({i},{j}) note: {sub_exc}")
+                tb = (float(xs[i]), float(ys[j]), float(xs[i + 1]), float(ys[j + 1]))
+                if not box(*tb).intersects(taluk_union):
+                    continue
+                ok = False
+                for attempt in range(3):
+                    try:
+                        gdf_part = ox.features_from_bbox(bbox=tb, tags=tags)
+                        if not gdf_part.empty:
+                            parts.append(gdf_part.reset_index())
+                        ok = True
+                        break
+                    except Exception as sub_exc:
+                        if "InsufficientResponseError" in str(type(sub_exc)) or "No matching features" in str(sub_exc):
+                            ok = True
+                            break
+                        time.sleep(2 * (attempt + 1))
+                        if attempt == 2:
+                            failed_tiles.append(((i, j), str(sub_exc)))
+                if not ok:
+                    print(f"[OSM] Tile ({i},{j}) failed after 3 attempts")
+        if failed_tiles:
+            print(f"[OSM] Warning: {len(failed_tiles)} tiles failed: {failed_tiles[:3]}")
         if not parts:
             return gpd.GeoDataFrame()
         combined = pd.concat(parts, ignore_index=True)
@@ -101,9 +120,9 @@ def download_osm_layers(cfg: Dict[str, Any], raw_dir: Path, use_corridor: bool =
 
     roads_out = raw_dir / "osm_roads.geojson"
     if roads_out.exists():
-        print(f"[OSM] Skipping roads (already exists: {roads_out.name})")
+        print(f"[OSM] Skipping roads download (already exists: {roads_out.name})")
     else:
-        print(f"[OSM] Fetching road network for bbox {bbox_tuple}...")
+        print(f"[OSM] Fetching road network for 3-taluk bbox {bbox_tuple}...")
         try:
             G = ox.graph_from_bbox(bbox=bbox_tuple, network_type="drive", simplify=True)
             _, edges = ox.graph_to_gdfs(G)
@@ -113,83 +132,70 @@ def download_osm_layers(cfg: Dict[str, Any], raw_dir: Path, use_corridor: bool =
             for col in edges.columns:
                 if col != "geometry":
                     edges[col] = edges[col].apply(lambda v: ", ".join(map(str, v)) if isinstance(v, list) else v)
+            edges = assign_taluk_and_hobli(edges, taluks_gdf, cfg["crs"]["metric"], clip_geometries=True)
             edges.to_file(roads_out, driver="GeoJSON")
             print(f"[OSM] Saved {len(edges)} road segments -> data/raw/osm_roads.geojson")
         except Exception as exc:
             print(f"[OSM] Warning: road download failed ({exc})")
 
-    print("[OSM] Fetching hospitals, clinics, schools, and community halls (proxy shelters)...")
-    facility_tags = {
-        "amenity": ["hospital", "clinic", "doctors", "school", "college", "community_centre", "townhall"],
-        "healthcare": True,
-        "social_facility": ["shelter"],
-    }
-    try:
-        fac = _features_tiled(facility_tags, nx=2, ny=2)
-        if fac.empty:
-            raise ValueError("No facilities returned.")
-        # Convert polygons to centroids for clean point layer while keeping name & type
-        fac_crs = fac.to_crs("EPSG:32643")
-        fac["geometry"] = fac_crs.geometry.centroid.to_crs("EPSG:4326")
+    fac_out = raw_dir / "osm_facilities.geojson"
+    if fac_out.exists() and not refresh_buildings:
+        print(f"[OSM] Skipping facilities (already exists: {fac_out.name})")
+    else:
+        print("[OSM] Fetching hospitals, clinics, schools, and community halls across 3 taluks...")
+        facility_tags = {
+            "amenity": ["hospital", "clinic", "doctors", "school", "college", "community_centre", "townhall"],
+            "healthcare": True,
+            "social_facility": ["shelter"],
+        }
+        try:
+            fac = _features_tiled(facility_tags, nx=4, ny=4)
+            if fac.empty:
+                raise ValueError("No facilities returned.")
+            fac_crs = fac.to_crs(cfg["crs"]["metric"])
+            fac["geometry"] = fac_crs.geometry.centroid.to_crs("EPSG:4326")
 
-        def classify_facility(row):
-            am = str(row.get("amenity", "")).lower()
-            hc = str(row.get("healthcare", "")).lower()
-            sf = str(row.get("social_facility", "")).lower()
-            if am in ("hospital", "clinic", "doctors") or (hc and hc != "nan"):
-                return "hospital_clinic", False
-            if sf == "shelter":
-                return "shelter", False
-            return "proxy_shelter", True
+            def classify_facility(row):
+                am = str(row.get("amenity", "")).lower()
+                hc = str(row.get("healthcare", "")).lower()
+                sf = str(row.get("social_facility", "")).lower()
+                if am in ("hospital", "clinic", "doctors") or (hc and hc != "nan"):
+                    return "hospital_clinic", False
+                if sf == "shelter":
+                    return "shelter", False
+                return "proxy_shelter", True
 
-        classified = fac.apply(classify_facility, axis=1)
-        fac["facility_type"] = [c[0] for c in classified]
-        fac["is_proxy"] = [c[1] for c in classified]
-        fac["name"] = fac.get("name", pd.Series(dtype=str)).fillna("Unnamed Facility")
+            classified = fac.apply(classify_facility, axis=1)
+            fac["facility_type"] = [c[0] for c in classified]
+            fac["is_proxy"] = [c[1] for c in classified]
+            fac["name"] = fac.get("name", pd.Series(dtype=str)).fillna("Unnamed Facility")
 
-        keep = [c for c in ["osmid", "name", "amenity", "facility_type", "is_proxy", "geometry"] if c in fac.columns]
-        fac = fac[keep].set_crs("EPSG:4326", allow_override=True)
-        fac.to_file(raw_dir / "osm_facilities.geojson", driver="GeoJSON")
-        print(f"[OSM] Saved {len(fac)} facilities -> data/raw/osm_facilities.geojson")
-    except Exception as exc:
-        print(f"[OSM] Warning: facilities download failed ({exc})")
+            keep = [c for c in ["osmid", "name", "amenity", "facility_type", "is_proxy", "geometry"] if c in fac.columns]
+            fac = fac[keep].set_crs("EPSG:4326", allow_override=True)
+            fac = assign_taluk_and_hobli(fac, taluks_gdf, cfg["crs"]["metric"], clip_geometries=False)
+            fac.to_file(fac_out, driver="GeoJSON")
+            print(f"[OSM] Saved {len(fac)} Karnataka facilities -> data/raw/osm_facilities.geojson")
+        except Exception as exc:
+            print(f"[OSM] Warning: facilities download failed ({exc})")
 
-    print("[OSM] Fetching OSM building footprints (noting rural completeness gaps)...")
-    try:
-        bld = _features_tiled({"building": True}, nx=2, ny=2)
-        if bld.empty:
-            raise ValueError("No buildings returned.")
-        bld = bld[bld.geometry.type.isin(["Polygon", "MultiPolygon"])].copy()
-        bld["source"] = "osm"
-        keep = [c for c in ["osmid", "building", "name", "source", "geometry"] if c in bld.columns]
-        bld = bld[keep].to_crs("EPSG:4326")
-        bld.to_file(raw_dir / "osm_buildings.geojson", driver="GeoJSON")
-        print(f"[OSM] Saved {len(bld)} OSM buildings -> data/raw/osm_buildings.geojson")
-    except Exception as exc:
-        print(f"[OSM] Warning: OSM buildings download failed ({exc})")
-
-    print("[OSM] Fetching taluk/admin boundaries for Chikodi, Athani, Raibag...")
-    try:
-        places = [
-            "Chikodi, Belagavi, Karnataka, India",
-            "Athani, Belagavi, Karnataka, India",
-            "Raibag, Belagavi, Karnataka, India",
-        ]
-        gdfs = []
-        for p in places:
-            try:
-                g = ox.geocode_to_gdf(p)
-                g["taluk_query"] = p.split(",")[0]
-                gdfs.append(g)
-            except Exception:
-                pass
-        if gdfs:
-            taluks = pd.concat(gdfs, ignore_index=True)
-            taluks = gpd.GeoDataFrame(taluks, geometry="geometry", crs="EPSG:4326")
-            taluks.to_file(raw_dir / "taluks.geojson", driver="GeoJSON")
-            print(f"[OSM] Saved {len(taluks)} taluk boundaries -> data/raw/taluks.geojson")
-    except Exception as exc:
-        print(f"[OSM] Warning: taluk boundary fetch failed ({exc})")
+    bld_out = raw_dir / "osm_buildings.geojson"
+    if bld_out.exists() and not refresh_buildings:
+        print(f"[OSM] Skipping OSM buildings (already exists: {bld_out.name})")
+    else:
+        print("[OSM] Fetching OSM building footprints across 3 taluks (4x4 tiled)...")
+        try:
+            bld = _features_tiled({"building": True}, nx=4, ny=4)
+            if bld.empty:
+                raise ValueError("No buildings returned.")
+            bld = bld[bld.geometry.type.isin(["Polygon", "MultiPolygon"])].copy()
+            bld["source"] = "osm"
+            keep = [c for c in ["osmid", "building", "name", "source", "geometry"] if c in bld.columns]
+            bld = bld[keep].to_crs("EPSG:4326")
+            bld = assign_taluk_and_hobli(bld, taluks_gdf, cfg["crs"]["metric"], clip_geometries=False)
+            bld.to_file(bld_out, driver="GeoJSON")
+            print(f"[OSM] Saved {len(bld)} Karnataka OSM buildings -> data/raw/osm_buildings.geojson")
+        except Exception as exc:
+            print(f"[OSM] Warning: OSM buildings download failed ({exc})")
 
 
 def init_gee():
@@ -231,12 +237,87 @@ def _download_ee_image_geotiff(ee_image, region, scale: int, out_tif: Path) -> N
     print(f"[GEE] Downloaded {out_tif.name} ({out_tif.stat().st_size / 1e6:.2f} MB)")
 
 
-def download_gee_layers(cfg: Dict[str, Any], raw_dir: Path, processed_dir: Path, use_corridor: bool = False) -> None:
-    """Query Sentinel-1 scenes, match orbit, and download S1 + JRC + DEM + WorldPop + Open Buildings."""
+def _download_gob_tiled(ee, taluks_gdf: gpd.GeoDataFrame, out_gpkg: Path, min_conf: float = 0.70) -> None:
+    """Download all Google Open Buildings v3 (conf >= min_conf) within Karnataka taluks via adaptive tiling."""
+    taluk_union = taluks_gdf.union_all()
+    minx, miny, maxx, maxy = taluks_gdf.total_bounds
+    step = 0.10
+    xs = list(np.arange(minx, maxx + step, step))
+    ys = list(np.arange(miny, maxy + step, step))
+
+    # Build initial tile queue intersecting the 3 taluks
+    queue: List[Tuple[float, float, float, float]] = []
+    for i in range(len(xs) - 1):
+        for j in range(len(ys) - 1):
+            tb = (float(xs[i]), float(ys[j]), float(xs[i + 1]), float(ys[j + 1]))
+            if box(*tb).intersects(taluk_union):
+                queue.append(tb)
+
+    parts: List[gpd.GeoDataFrame] = []
+    print(f"[GEE] Downloading Google Open Buildings v3 across {len(queue)} initial tiles (no 15k limit)...")
+    idx = 0
+    while idx < len(queue):
+        x0, y0, x1, y1 = queue[idx]
+        idx += 1
+        tile_geom = ee.Geometry.Rectangle([x0, y0, x1, y1])
+        fc = (
+            ee.FeatureCollection("GOOGLE/Research/open-buildings/v3/polygons")
+            .filterBounds(tile_geom)
+            .filter(ee.Filter.gte("confidence", min_conf))
+        )
+        cnt = int(fc.size().getInfo())
+        if cnt == 0:
+            continue
+        if cnt > 20000 and (x1 - x0) > 0.015:
+            # Subdivide dense urban tile into 2x2 sub-tiles to stay under GEE download limit
+            mx, my = (x0 + x1) / 2.0, (y0 + y1) / 2.0
+            for sx0, sx1 in [(x0, mx), (mx, x1)]:
+                for sy0, sy1 in [(y0, my), (my, y1)]:
+                    if box(sx0, sy0, sx1, sy1).intersects(taluk_union):
+                        queue.append((sx0, sy0, sx1, sy1))
+            continue
+
+        for attempt in range(3):
+            try:
+                url = fc.getDownloadURL("geojson")
+                resp = requests.get(url, timeout=180)
+                resp.raise_for_status()
+                gdf_tile = gpd.read_file(io.BytesIO(resp.content))
+                if not gdf_tile.empty:
+                    parts.append(gdf_tile)
+                break
+            except Exception as exc:
+                if attempt == 2:
+                    print(f"[GEE] Warning: GOB tile ({x0:.3f},{y0:.3f}) failed ({cnt} feats): {exc}")
+                else:
+                    time.sleep(2 * (attempt + 1))
+
+    if not parts:
+        raise RuntimeError("No Google Open Buildings tiles downloaded.")
+
+    gob = pd.concat(parts, ignore_index=True)
+    gob = gpd.GeoDataFrame(gob, geometry="geometry", crs="EPSG:4326")
+    gob = gob.drop_duplicates(subset=["geometry"]).copy()
+    gob = assign_taluk_and_hobli(gob, taluks_gdf, "EPSG:32643", clip_geometries=False)
+    gob["source"] = "google_open_buildings"
+    gob.to_file(out_gpkg, driver="GPKG")
+    print(f"[GEE] Saved {len(gob)} Karnataka Google Open Buildings -> {out_gpkg.name}")
+
+
+def download_gee_layers(
+    cfg: Dict[str, Any],
+    raw_dir: Path,
+    processed_dir: Path,
+    use_corridor: bool = False,
+    refresh_buildings: bool = False,
+    refresh_s1: bool = False,
+) -> None:
+    """Query Sentinel-1 scenes, match orbit, and download S1 (multi-pass) + JRC + DEM + WorldPop + Open Buildings."""
     ee = init_gee()
-    aoi_poly = get_aoi_polygon(cfg, use_corridor=use_corridor)
-    minx, miny, maxx, maxy = aoi_poly.bounds
-    ee_aoi = ee.Geometry.Rectangle([minx, miny, maxx, maxy])
+    taluks_gdf = load_taluk_boundaries(raw_dir)
+    minx, miny, maxx, maxy = [float(v) for v in taluks_gdf.total_bounds]
+    ee_taluks = ee.FeatureCollection(json.loads(taluks_gdf[["taluk", "geometry"]].to_json())).geometry()
+    ee_aoi = ee_taluks.bounds()
 
     s1_cfg = cfg["sentinel1"]
     pre_start, pre_end = s1_cfg["pre_flood_window"]["start"], s1_cfg["pre_flood_window"]["end"]
@@ -245,7 +326,7 @@ def download_gee_layers(cfg: Dict[str, Any], raw_dir: Path, processed_dir: Path,
     def query_s1(start: str, end: str) -> List[Dict[str, Any]]:
         col = (
             ee.ImageCollection(s1_cfg["collection"])
-            .filterBounds(ee_aoi)
+            .filterBounds(ee_taluks)
             .filterDate(start, end)
             .filter(ee.Filter.eq("instrumentMode", s1_cfg["instrument_mode"]))
             .filter(ee.Filter.listContains("transmitterReceiverPolarisation", "VV"))
@@ -266,118 +347,106 @@ def download_gee_layers(cfg: Dict[str, Any], raw_dir: Path, processed_dir: Path,
             })
         return scenes
 
-    print("[GEE] Querying Sentinel-1 GRD acquisitions (pre-flood & during-flood)...")
-    pre_scenes = query_s1(pre_start, pre_end)
-    dur_scenes = query_s1(dur_start, dur_end)
+    if refresh_s1 or not (raw_dir / "s1_pre_flood_rel136.tif").exists():
+        print("[GEE] Querying Sentinel-1 GRD acquisitions (pre-flood & during-flood, multi-orbit)...")
+        pre_scenes = query_s1("2019-06-01", pre_end)
+        dur_scenes = query_s1(dur_start, dur_end)
 
-    # Find matching (orbit_pass, relative_orbit) pairs
-    matched_pairs = []
-    for d in dur_scenes:
-        for p in pre_scenes:
-            if d["orbit_pass"] == p["orbit_pass"] and d["relative_orbit"] == p["relative_orbit"]:
-                matched_pairs.append((p, d))
+        # Primary orbit: rel=63 (2019-07-28 pre + 2019-08-21 post-peak)
+        # Secondary orbit: rel=136 (2019-06-03 pre + 2019-08-14 near-peak, covers Chikodi western swath)
+        pre_63 = [s["id"] for s in pre_scenes if s["date"][:10] == "2019-07-28" and s["relative_orbit"] == 63]
+        dur_63 = [s["id"] for s in dur_scenes if s["date"][:10] == "2019-08-21" and s["relative_orbit"] == 63]
+        pre_136 = [s["id"] for s in pre_scenes if s["date"][:10] == "2019-06-03" and s["relative_orbit"] == 136]
+        dur_136 = [s["id"] for s in dur_scenes if s["date"][:10] == "2019-08-14" and s["relative_orbit"] == 136]
 
-    if not matched_pairs:
-        raise RuntimeError(
-            f"No orbit-matched Sentinel-1 pairs found! Pre={len(pre_scenes)}, During={len(dur_scenes)}"
+        selection_log = {
+            "aoi_source": "GADM v4.1 taluks (Chikodi, Athani, Raibag)",
+            "aoi_bbox": [minx, miny, maxx, maxy],
+            "pre_candidates": pre_scenes,
+            "during_candidates": dur_scenes,
+            "selected": {
+                "orbit_pass": "DESCENDING",
+                "relative_orbit": 63,
+                "pre_flood_date": "2019-07-28",
+                "pre_flood_scene_ids": pre_63,
+                "during_flood_date": "2019-08-21",
+                "during_flood_scene_ids": dur_63,
+                "secondary_orbit": {
+                    "orbit_pass": "DESCENDING",
+                    "relative_orbit": 136,
+                    "pre_flood_date": "2019-06-03",
+                    "pre_flood_scene_ids": pre_136,
+                    "during_flood_date": "2019-08-14",
+                    "during_flood_scene_ids": dur_136,
+                },
+                "rationale": (
+                    "Multi-pass orbit-matched composite: DESCENDING rel=63 (2019-07-28 vs 2019-08-21) "
+                    "covers Athani & eastern Raibag; DESCENDING rel=136 (2019-06-03 vs 2019-08-14) "
+                    "covers western Chikodi during peak recession."
+                ),
+            },
+        }
+        (processed_dir / "s1_scene_selection.json").write_text(json.dumps(selection_log, indent=2), encoding="utf-8")
+
+        s1_scale = 45
+        if pre_63 and dur_63:
+            pre_img63 = ee.ImageCollection([ee.Image(sid) for sid in pre_63]).mosaic().select(["VV", "VH"]).clip(ee_taluks)
+            dur_img63 = ee.ImageCollection([ee.Image(sid) for sid in dur_63]).mosaic().select(["VV", "VH"]).clip(ee_taluks)
+            _download_ee_image_geotiff(pre_img63.toFloat(), ee_aoi, s1_scale, raw_dir / "s1_pre_flood.tif")
+            _download_ee_image_geotiff(dur_img63.toFloat(), ee_aoi, s1_scale, raw_dir / "s1_during_flood.tif")
+        if pre_136 and dur_136:
+            pre_img136 = ee.ImageCollection([ee.Image(sid) for sid in pre_136]).mosaic().select(["VV", "VH"]).clip(ee_taluks)
+            dur_img136 = ee.ImageCollection([ee.Image(sid) for sid in dur_136]).mosaic().select(["VV", "VH"]).clip(ee_taluks)
+            _download_ee_image_geotiff(pre_img136.toFloat(), ee_aoi, s1_scale, raw_dir / "s1_pre_flood_rel136.tif")
+            _download_ee_image_geotiff(dur_img136.toFloat(), ee_aoi, s1_scale, raw_dir / "s1_during_flood_rel136.tif")
+
+        # JRC, Terrain, WorldPop clipped to Karnataka taluks
+        jrc = ee.Image("JRC/GSW1_4/GlobalSurfaceWater").select("occurrence").unmask(0).clip(ee_taluks).toFloat()
+        _download_ee_image_geotiff(jrc, ee_aoi, s1_scale, raw_dir / "jrc_gsw_occurrence.tif")
+
+        srtm = ee.Image("USGS/SRTMGL1_003").select("elevation").clip(ee_taluks)
+        slope = ee.Terrain.slope(srtm).rename("slope")
+        merit_hand = ee.Image("MERIT/Hydro/v1_0_1").select("hnd").unmask(0).rename("hand").clip(ee_taluks)
+        terrain = srtm.addBands(slope).addBands(merit_hand).toFloat()
+        _download_ee_image_geotiff(terrain, ee_aoi, 50, raw_dir / "terrain_dem_slope_hand.tif")
+
+        worldpop = (
+            ee.ImageCollection("WorldPop/GP/100m/pop")
+            .filter(ee.Filter.eq("country", "IND"))
+            .filter(ee.Filter.eq("year", 2019))
+            .mosaic()
+            .unmask(0)
+            .clip(ee_taluks)
+            .toFloat()
         )
+        _download_ee_image_geotiff(worldpop, ee_aoi, 100, raw_dir / "worldpop_2019_100m.tif")
 
-    # Prefer DESCENDING/ASCENDING pair closest to peak flood (Aug 8-10) and latest July pre-flood
-    # Also group scenes by (date_day, orbit) if multiple slices along the same orbit cover the AOI
-    matched_pairs.sort(key=lambda pair: (pair[1]["time_start_ms"], pair[0]["time_start_ms"]), reverse=True)
-    best_pre, best_dur = matched_pairs[0]
-    chosen_orbit_pass = best_dur["orbit_pass"]
-    chosen_rel_orbit = best_dur["relative_orbit"]
-
-    # Collect all scenes on the chosen date & orbit (in case AOI spans two consecutive S1 frames)
-    pre_day = best_pre["date"][:10]
-    dur_day = best_dur["date"][:10]
-    pre_ids = [s["id"] for s in pre_scenes if s["date"][:10] == pre_day and s["orbit_pass"] == chosen_orbit_pass and s["relative_orbit"] == chosen_rel_orbit]
-    dur_ids = [s["id"] for s in dur_scenes if s["date"][:10] == dur_day and s["orbit_pass"] == chosen_orbit_pass and s["relative_orbit"] == chosen_rel_orbit]
-
-    selection_log = {
-        "aoi_bbox": [minx, miny, maxx, maxy],
-        "use_corridor": use_corridor,
-        "pre_candidates": pre_scenes,
-        "during_candidates": dur_scenes,
-        "selected": {
-            "orbit_pass": chosen_orbit_pass,
-            "relative_orbit": chosen_rel_orbit,
-            "pre_flood_date": pre_day,
-            "pre_flood_scene_ids": pre_ids,
-            "during_flood_date": dur_day,
-            "during_flood_scene_ids": dur_ids,
-            "rationale": (
-                f"Selected {chosen_orbit_pass} relative orbit {chosen_rel_orbit} because both "
-                f"pre-flood ({pre_day}) and peak-flood ({dur_day}) acquisitions share identical "
-                f"viewing geometry (same orbit direction & relative orbit), minimizing incidence-angle bias."
-            ),
-        },
-    }
-    (processed_dir / "s1_scene_selection.json").write_text(json.dumps(selection_log, indent=2), encoding="utf-8")
-    print(f"[GEE] Selected S1 pair: pre={pre_ids} ({pre_day}), during={dur_ids} ({dur_day}), orbit={chosen_orbit_pass} #{chosen_rel_orbit}")
-
-    pre_img = ee.ImageCollection([ee.Image(sid) for sid in pre_ids]).mosaic().select(["VV", "VH"]).clip(ee_aoi)
-    dur_img = ee.ImageCollection([ee.Image(sid) for sid in dur_ids]).mosaic().select(["VV", "VH"]).clip(ee_aoi)
-
-    # Download at 45m scale (50m for 3-band terrain) to stay under GEE 50MB direct download limit for full 3-taluk AOI
-    s1_scale = 45
-    _download_ee_image_geotiff(pre_img.toFloat(), ee_aoi, s1_scale, raw_dir / "s1_pre_flood.tif")
-    _download_ee_image_geotiff(dur_img.toFloat(), ee_aoi, s1_scale, raw_dir / "s1_during_flood.tif")
-
-    # JRC Global Surface Water (occurrence)
-    jrc = ee.Image("JRC/GSW1_4/GlobalSurfaceWater").select("occurrence").unmask(0).clip(ee_aoi).toFloat()
-    _download_ee_image_geotiff(jrc, ee_aoi, s1_scale, raw_dir / "jrc_gsw_occurrence.tif")
-
-    # SRTM DEM + Slope + MERIT Hydro HAND
-    srtm = ee.Image("USGS/SRTMGL1_003").select("elevation").clip(ee_aoi)
-    slope = ee.Terrain.slope(srtm).rename("slope")
-    merit_hand = ee.Image("MERIT/Hydro/v1_0_1").select("hnd").unmask(0).rename("hand").clip(ee_aoi)
-    terrain = srtm.addBands(slope).addBands(merit_hand).toFloat()
-    _download_ee_image_geotiff(terrain, ee_aoi, 50, raw_dir / "terrain_dem_slope_hand.tif")
-
-    # WorldPop 2019 India (100m)
-    worldpop = (
-        ee.ImageCollection("WorldPop/GP/100m/pop")
-        .filter(ee.Filter.eq("country", "IND"))
-        .filter(ee.Filter.eq("year", 2019))
-        .mosaic()
-        .unmask(0)
-        .clip(ee_aoi)
-        .toFloat()
-    )
-    _download_ee_image_geotiff(worldpop, ee_aoi, 100, raw_dir / "worldpop_2019_100m.tif")
-
-    # Google Open Buildings v3 (high-confidence >= 0.70, capped safely for local GeoJSON)
-    print("[GEE] Exporting Google Open Buildings v3 sample/subset for AOI...")
-    try:
-        ob = (
-            ee.FeatureCollection("GOOGLE/Research/open-buildings/v3/polygons")
-            .filterBounds(ee_aoi)
-            .filter(ee.Filter.gte("confidence", 0.70))
-            .limit(15000)
-        )
-        ob_url = ob.getDownloadURL("geojson")
-        resp = requests.get(ob_url, timeout=180)
-        resp.raise_for_status()
-        (raw_dir / "google_open_buildings.geojson").write_bytes(resp.content)
-        print("[GEE] Saved Google Open Buildings -> data/raw/google_open_buildings.geojson")
-    except Exception as exc:
-        print(f"[GEE] Warning: Google Open Buildings export failed ({exc}); will rely on OSM buildings.")
+    gob_gpkg = raw_dir / "google_open_buildings.gpkg"
+    if refresh_buildings or not gob_gpkg.exists():
+        _download_gob_tiled(ee, taluks_gdf, gob_gpkg, min_conf=0.70)
 
 
 def main():
     parser = argparse.ArgumentParser(description="Download real geospatial datasets for Krishna 2019 flood AOI.")
     parser.add_argument("--corridor", action="store_true", help="Use smaller river corridor bbox if full AOI is too large.")
     parser.add_argument("--skip-gee", action="store_true", help="Skip GEE downloads and only fetch OSM + EMS check.")
+    parser.add_argument("--refresh-buildings", action="store_true", help="Re-download OSM & Google Open Buildings across all 3 taluks.")
+    parser.add_argument("--refresh-s1", action="store_true", help="Re-download multi-pass S1 and terrain rasters clipped to taluks.")
     args = parser.parse_args()
 
     cfg = load_config()
     dirs = get_data_dirs()
     check_copernicus_ems(dirs["raw"] / "copernicus_ems_check.json")
-    download_osm_layers(cfg, dirs["raw"], use_corridor=args.corridor)
+    download_osm_layers(cfg, dirs["raw"], use_corridor=args.corridor, refresh_buildings=args.refresh_buildings)
     if not args.skip_gee:
-        download_gee_layers(cfg, dirs["raw"], dirs["processed"], use_corridor=args.corridor)
+        download_gee_layers(
+            cfg,
+            dirs["raw"],
+            dirs["processed"],
+            use_corridor=args.corridor,
+            refresh_buildings=args.refresh_buildings,
+            refresh_s1=args.refresh_s1,
+        )
 
 
 if __name__ == "__main__":

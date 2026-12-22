@@ -121,6 +121,7 @@ def get_summary(db: Session = Depends(get_db)) -> Dict[str, Any]:
     return {
         "flood": flood_sum,
         "overlay": overlay_sum,
+        "taluk_summary": overlay_sum.get("taluk_summary", []),
         "sentinel1": s1_info.get("selected", {}),
         "reports": {
             "total_clusters": total_clusters,

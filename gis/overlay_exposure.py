@@ -17,23 +17,31 @@ from rasterstats import zonal_stats
 from shapely.geometry import box
 from shapely.strtree import STRtree
 
+from gis.boundaries import assign_taluk_and_hobli, load_taluk_boundaries
 from gis.config import get_aoi_polygon, get_data_dirs, load_config
 
 
-def merge_buildings(osm_path: Path, google_path: Path, metric_crs: str) -> gpd.GeoDataFrame:
+def merge_buildings(
+    osm_path: Path,
+    google_path: Path,
+    metric_crs: str,
+    bbox_4326: Optional[tuple] = None,
+) -> gpd.GeoDataFrame:
     """Merge OSM buildings and Google Open Buildings, removing spatial duplicates."""
     frames = []
     if osm_path.exists():
-        osm_b = gpd.read_file(osm_path)
+        osm_b = gpd.read_file(osm_path, bbox=bbox_4326) if bbox_4326 else gpd.read_file(osm_path)
         if not osm_b.empty:
             osm_b["source"] = "osm"
-            frames.append(osm_b[["source", "geometry"]].to_crs(metric_crs))
+            keep = [c for c in ["source", "taluk", "hobli", "geometry"] if c in osm_b.columns]
+            frames.append(osm_b[keep].to_crs(metric_crs))
 
     if google_path.exists():
-        gob = gpd.read_file(google_path)
+        gob = gpd.read_file(google_path, bbox=bbox_4326) if bbox_4326 else gpd.read_file(google_path)
         if not gob.empty:
             gob["source"] = "google_open_buildings"
-            gob = gob[["source", "geometry"]].to_crs(metric_crs)
+            keep = [c for c in ["source", "taluk", "hobli", "geometry"] if c in gob.columns]
+            gob = gob[keep].to_crs(metric_crs)
             if frames:
                 # Remove Google buildings that overlap existing OSM buildings
                 osm_union = frames[0]
@@ -78,39 +86,79 @@ def run_overlay_exposure() -> Dict[str, Any]:
         print("[OVERLAY] Warning: Flood extent is empty.")
         return {"affected_buildings": 0, "blocked_roads": 0, "exposure_cells": 0}
 
+    taluks_gdf = load_taluk_boundaries(raw_dir)
+    if "taluk" not in flood_gdf.columns or "hobli" not in flood_gdf.columns:
+        flood_gdf = assign_taluk_and_hobli(flood_gdf, taluks_gdf, metric_crs, clip_geometries=True)
     flood_utm = flood_gdf.to_crs(metric_crs)
 
-    # 1. Buildings overlay
-    print("[OVERLAY] Merging OSM + Google Open Buildings & intersecting with flood...")
-    buildings_utm = merge_buildings(raw_dir / "osm_buildings.geojson", raw_dir / "google_open_buildings.geojson", metric_crs)
-    if not buildings_utm.empty:
+    # 1. Buildings overlay (prefer full tiled GeoPackage if present)
+    print("[OVERLAY] Merging OSM + Google Open Buildings & intersecting with Karnataka flood...")
+    gob_path = raw_dir / "google_open_buildings.gpkg"
+    if not gob_path.exists():
+        gob_path = raw_dir / "google_open_buildings.geojson"
+    osm_b_path = raw_dir / "osm_buildings.geojson"
+
+    # Count total Karnataka buildings across sources using bbox of taluks
+    taluk_bbox = tuple(float(v) for v in taluks_gdf.total_bounds)
+    flood_bbox_buf = tuple(
+        float(v)
+        for v in flood_utm.buffer(float(exp_cfg["building_buffer_m"]) + 50.0).to_crs("EPSG:4326").total_bounds
+    )
+    buildings_near_flood = merge_buildings(osm_b_path, gob_path, metric_crs, bbox_4326=flood_bbox_buf)
+    buildings_near_flood = assign_taluk_and_hobli(buildings_near_flood, taluks_gdf, metric_crs, clip_geometries=False)
+
+    if not buildings_near_flood.empty:
         bld_buf = flood_utm.copy()
         bld_buf["geometry"] = bld_buf.geometry.buffer(float(exp_cfg["building_buffer_m"]))
-        aff_bld = gpd.sjoin(buildings_utm, bld_buf[["confidence_mean", "uncertainty_class", "geometry"]], how="inner", predicate="intersects")
+        aff_bld = gpd.sjoin(
+            buildings_near_flood,
+            bld_buf[["confidence_mean", "uncertainty_class", "geometry"]],
+            how="inner",
+            predicate="intersects",
+        )
         aff_bld = aff_bld.drop(columns=["index_right"]).drop_duplicates(subset=["geometry"])
     else:
-        aff_bld = gpd.GeoDataFrame(columns=["source", "confidence_mean", "uncertainty_class", "geometry"], crs=metric_crs)
+        aff_bld = gpd.GeoDataFrame(
+            columns=["source", "taluk", "hobli", "confidence_mean", "uncertainty_class", "geometry"],
+            crs=metric_crs,
+        )
     _export_with_lite(aff_bld, proc_dir / "affected_buildings.geojson", tol_deg)
 
-    # 2. Roads overlay
-    print("[OVERLAY] Identifying potentially blocked/flooded road segments...")
+    # Count total buildings in Karnataka (without loading full geometries into spatial join)
+    import pyogrio
+    total_osm_ka = int(pyogrio.read_info(osm_b_path)["features"]) if osm_b_path.exists() else 0
+    total_gob_ka = int(pyogrio.read_info(gob_path)["features"]) if gob_path.exists() else 0
+
+    # 2. Roads overlay (clipped to Karnataka taluks)
+    print("[OVERLAY] Identifying potentially blocked/flooded Karnataka road segments...")
     roads_path = raw_dir / "osm_roads.geojson"
     if roads_path.exists():
-        roads_utm = gpd.read_file(roads_path).to_crs(metric_crs)
+        roads_utm = gpd.read_file(roads_path, bbox=taluk_bbox).to_crs(metric_crs)
+        roads_utm = assign_taluk_and_hobli(roads_utm, taluks_gdf, metric_crs, clip_geometries=True)
         rd_buf = flood_utm.copy()
         rd_buf["geometry"] = rd_buf.geometry.buffer(float(exp_cfg["road_buffer_m"]))
-        blk_roads = gpd.sjoin(roads_utm, rd_buf[["confidence_mean", "uncertainty_class", "geometry"]], how="inner", predicate="intersects")
+        blk_roads = gpd.sjoin(
+            roads_utm,
+            rd_buf[["confidence_mean", "uncertainty_class", "geometry"]],
+            how="inner",
+            predicate="intersects",
+        )
         blk_roads = blk_roads.drop(columns=["index_right"]).drop_duplicates(subset=["geometry"])
+        blk_roads["length_km"] = (blk_roads.geometry.length / 1000.0).round(4)
         blk_roads["is_blocked"] = True
     else:
-        blk_roads = gpd.GeoDataFrame(columns=["name", "highway", "confidence_mean", "is_blocked", "geometry"], crs=metric_crs)
+        blk_roads = gpd.GeoDataFrame(
+            columns=["name", "highway", "taluk", "hobli", "length_km", "confidence_mean", "is_blocked", "geometry"],
+            crs=metric_crs,
+        )
     _export_with_lite(blk_roads, proc_dir / "blocked_roads.geojson", tol_deg)
 
-    # 3. Facilities (Hospitals + Proxy Shelters)
-    print("[OVERLAY] Evaluating hospital & proxy-shelter accessibility...")
+    # 3. Facilities (Hospitals + Proxy Shelters, Karnataka only)
+    print("[OVERLAY] Evaluating Karnataka hospital & proxy-shelter accessibility...")
     fac_path = raw_dir / "osm_facilities.geojson"
     if fac_path.exists():
-        fac_utm = gpd.read_file(fac_path).to_crs(metric_crs)
+        fac_utm = gpd.read_file(fac_path, bbox=taluk_bbox).to_crs(metric_crs)
+        fac_utm = assign_taluk_and_hobli(fac_utm, taluks_gdf, metric_crs, clip_geometries=False)
         fac_join = gpd.sjoin(fac_utm, flood_utm[["confidence_mean", "geometry"]], how="left", predicate="intersects")
         fac_join = fac_join.groupby(fac_join.index).first()
         fac_utm["flood_confidence"] = fac_join["confidence_mean"].fillna(0.0)
@@ -118,7 +166,7 @@ def run_overlay_exposure() -> Dict[str, Any]:
         fac_utm["accessible"] = ~fac_utm["flood_affected"]
     else:
         fac_utm = gpd.GeoDataFrame(
-            columns=["name", "facility_type", "is_proxy", "flood_confidence", "flood_affected", "accessible", "geometry"],
+            columns=["name", "facility_type", "is_proxy", "taluk", "hobli", "flood_confidence", "flood_affected", "accessible", "geometry"],
             crs=metric_crs,
         )
     _export_with_lite(fac_utm, proc_dir / "facilities_status.geojson", tol_deg)
@@ -132,10 +180,11 @@ def run_overlay_exposure() -> Dict[str, Any]:
     grid_polys = [box(x, y, x + cell_size, y + cell_size) for x in xs[:-1] for y in ys[:-1]]
     grid_utm = gpd.GeoDataFrame({"cell_id": range(len(grid_polys)), "geometry": grid_polys}, crs=metric_crs)
 
-    # Keep only cells intersecting the flood extent
+    # Keep only cells intersecting the flood extent and inside Karnataka taluks
     grid_flood = gpd.sjoin(grid_utm, flood_utm[["confidence_mean", "geometry"]], how="inner", predicate="intersects")
     grid_agg = grid_flood.groupby("cell_id").agg({"confidence_mean": "mean"}).reset_index()
     grid_utm = grid_utm.merge(grid_agg, on="cell_id", how="inner").rename(columns={"confidence_mean": "flood_confidence"})
+    grid_utm = assign_taluk_and_hobli(grid_utm, taluks_gdf, metric_crs, clip_geometries=False)
 
     # Population per cell
     wp_path = raw_dir / "worldpop_2019_100m.tif"
@@ -205,14 +254,46 @@ def run_overlay_exposure() -> Dict[str, Any]:
 
     _export_with_lite(grid_utm, proc_dir / "exposure_grid.geojson", tol_deg)
 
+    # 5. Per-Taluk Summary Table (CSV + JSON)
+    taluk_rows = []
+    for t_name in ["Chikodi", "Athani", "Raibag"]:
+        t_flood = flood_utm[flood_utm["taluk"] == t_name] if "taluk" in flood_utm.columns else flood_utm.iloc[0:0]
+        t_bld = aff_bld[aff_bld["taluk"] == t_name] if "taluk" in aff_bld.columns else aff_bld.iloc[0:0]
+        t_rds = blk_roads[blk_roads["taluk"] == t_name] if "taluk" in blk_roads.columns else blk_roads.iloc[0:0]
+        t_grid = grid_utm[grid_utm["taluk"] == t_name] if "taluk" in grid_utm.columns else grid_utm.iloc[0:0]
+        t_fac = fac_utm[fac_utm["taluk"] == t_name] if "taluk" in fac_utm.columns else fac_utm.iloc[0:0]
+
+        hosp_flood = int(((t_fac["flood_affected"]) & (t_fac["facility_type"] == "hospital_clinic")).sum()) if not t_fac.empty else 0
+        shel_flood = int(((t_fac["flood_affected"]) & (t_fac["facility_type"].isin(["shelter", "proxy_shelter"]))).sum()) if not t_fac.empty else 0
+        taluk_rows.append({
+            "taluk": t_name,
+            "flooded_area_km2": round(float(t_flood.geometry.area.sum() / 1e6), 3) if not t_flood.empty else 0.0,
+            "affected_buildings": int(len(t_bld)),
+            "blocked_roads_count": int(len(t_rds)),
+            "flooded_road_km": round(float(t_rds["length_km"].sum()), 3) if not t_rds.empty and "length_km" in t_rds.columns else 0.0,
+            "exposed_population": round(float(t_grid["exposed_pop"].sum()), 1) if not t_grid.empty else 0.0,
+            "hospitals_in_flood_zone": hosp_flood,
+            "shelters_in_flood_zone": shel_flood,
+            "facilities_total": int(len(t_fac)),
+        })
+
+    taluk_df = pd.DataFrame(taluk_rows)
+    taluk_df.to_csv(proc_dir / "taluk_summary.csv", index=False)
+
+    total_road_km = round(float(blk_roads["length_km"].sum()), 3) if not blk_roads.empty and "length_km" in blk_roads.columns else 0.0
     summary = {
-        "total_buildings_merged": int(len(buildings_utm)),
+        "aoi_source": "GADM v4.1 taluks (Chikodi, Athani, Raibag)",
+        "total_osm_buildings_ka": total_osm_ka,
+        "total_gob_buildings_ka": total_gob_ka,
+        "total_buildings_merged": int(total_osm_ka + total_gob_ka),
         "affected_buildings": int(len(aff_bld)),
         "blocked_roads": int(len(blk_roads)),
+        "blocked_roads_km": total_road_km,
         "facilities_total": int(len(fac_utm)),
         "facilities_accessible": int(fac_utm["accessible"].sum()) if not fac_utm.empty else 0,
         "exposure_cells": int(len(grid_utm)),
         "estimated_exposed_population": round(float(grid_utm["exposed_pop"].sum()), 1) if not grid_utm.empty else 0.0,
+        "taluk_summary": taluk_rows,
     }
     (proc_dir / "overlay_summary.json").write_text(json.dumps(summary, indent=2), encoding="utf-8")
     print(f"[OVERLAY] Summary: {summary}")

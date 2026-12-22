@@ -13,12 +13,13 @@ import geopandas as gpd
 import matplotlib.pyplot as plt
 import numpy as np
 import rasterio
-from rasterio.features import shapes
+from rasterio.features import geometry_mask, shapes
 from rasterio.warp import Resampling, reproject
-from scipy.ndimage import binary_closing, binary_opening, distance_transform_edt, label, median_filter
+from scipy.ndimage import distance_transform_edt, label, median_filter
 from shapely.geometry import shape
 from skimage.filters import threshold_otsu
 
+from gis.boundaries import assign_taluk_and_hobli, load_taluk_boundaries
 from gis.config import get_data_dirs, load_config
 
 
@@ -89,24 +90,22 @@ def compute_flood_confidence(
 def _safe_otsu(diff_arr: np.ndarray, fallback: float) -> float:
     """Compute Otsu threshold on negative backscatter changes, bounded for stability."""
     vals = diff_arr[np.isfinite(diff_arr)]
-    vals = vals[(vals > -15.0) & (vals < 10.0)]
+    vals = vals[(vals > -15.0) & (vals < -0.5)]
     if vals.size < 100:
         return fallback
     try:
         otsu_t = float(threshold_otsu(vals))
-        # Clamp to sensible SAR flood drop range [-5.0, -1.0] dB
-        return float(np.clip(otsu_t, -5.0, -1.0))
+        # Clamp to sensible SAR flood drop range [-4.0, -1.5] dB
+        return float(np.clip(otsu_t, -4.0, -1.5))
     except Exception:
         return fallback
 
 
 def clean_binary_mask(mask: np.ndarray, pixel_area_m2: float, min_mapping_unit_m2: float) -> np.ndarray:
-    """Remove speckle noise via morphological opening/closing and minimum mapping unit filter."""
-    cleaned = binary_opening(mask, structure=np.ones((3, 3)))
-    cleaned = binary_closing(cleaned, structure=np.ones((3, 3)))
-    labeled, num_features = label(cleaned)
+    """Remove isolated speckle patches smaller than the minimum mapping unit without eroding narrow river channels."""
+    labeled, num_features = label(mask)
     if num_features == 0:
-        return cleaned.astype(np.uint8)
+        return mask.astype(np.uint8)
     min_pixels = max(1, int(np.ceil(min_mapping_unit_m2 / pixel_area_m2)))
     counts = np.bincount(labeled.ravel())
     keep = counts >= min_pixels
@@ -166,7 +165,39 @@ def run_flood_detection() -> Dict[str, Any]:
         max_slope_deg=float(s1_cfg["max_slope_deg"]),
     )
 
-    # Approximate pixel area at 16.6 deg N (~30m x 30m = 900 m2)
+    # Multi-pass composite: include rel=136 (2019-06-03 vs 2019-08-14) for western Chikodi coverage
+    pre_136_path = raw_dir / "s1_pre_flood_rel136.tif"
+    dur_136_path = raw_dir / "s1_during_flood_rel136.tif"
+    passes_used = ["rel=63 (2019-07-28 vs 2019-08-21)"]
+    if pre_136_path.exists() and dur_136_path.exists():
+        pre136_vv = median_filter(_reproject_to_match(pre_136_path, meta, band=1), size=ksize)
+        pre136_vh = median_filter(_reproject_to_match(pre_136_path, meta, band=2), size=ksize)
+        dur136_vv = median_filter(_reproject_to_match(dur_136_path, meta, band=1), size=ksize)
+        dur136_vh = median_filter(_reproject_to_match(dur_136_path, meta, band=2), size=ksize)
+        conf_136 = compute_flood_confidence(
+            vv_diff=dur136_vv - pre136_vv,
+            vh_diff=dur136_vh - pre136_vh,
+            slope=slope,
+            hand=hand,
+            perm_water=perm_water,
+            vv_thresh=vv_thresh,
+            vh_thresh=vh_thresh,
+            max_slope_deg=float(s1_cfg["max_slope_deg"]),
+        )
+        conf = np.fmax(conf, conf_136)
+        passes_used.append("rel=136 (2019-06-03 vs 2019-08-14)")
+
+    # Clip to Karnataka taluk polygons (Chikodi, Athani, Raibag)
+    taluks_gdf = load_taluk_boundaries(raw_dir)
+    inside_taluks = geometry_mask(
+        taluks_gdf.to_crs(meta["crs"]).geometry,
+        out_shape=(meta["height"], meta["width"]),
+        transform=meta["transform"],
+        invert=True,
+    )
+    conf = np.where(inside_taluks, conf, 0.0).astype(np.float32)
+
+    # Approximate pixel area at 16.6 deg N
     deg_to_m = 111320.0 * np.cos(np.deg2rad(16.6))
     px_w_m = abs(meta["transform"].a) * deg_to_m
     px_h_m = abs(meta["transform"].e) * 110600.0
@@ -197,6 +228,7 @@ def run_flood_detection() -> Dict[str, Any]:
 
     if polys:
         gdf = gpd.GeoDataFrame({"geometry": polys}, crs="EPSG:4326")
+        gdf = assign_taluk_and_hobli(gdf, taluks_gdf, cfg["crs"]["metric"], clip_geometries=True)
         gdf_utm = gdf.to_crs(cfg["crs"]["metric"])
         gdf["area_km2"] = gdf_utm.geometry.area / 1e6
 
@@ -211,7 +243,7 @@ def run_flood_detection() -> Dict[str, Any]:
         )
     else:
         gdf = gpd.GeoDataFrame(
-            columns=["geometry", "area_km2", "confidence_mean", "confidence_max", "uncertainty_class"],
+            columns=["geometry", "taluk", "hobli", "area_km2", "confidence_mean", "confidence_max", "uncertainty_class"],
             crs="EPSG:4326",
         )
 
@@ -225,6 +257,8 @@ def run_flood_detection() -> Dict[str, Any]:
 
     total_area_km2 = float(gdf["area_km2"].sum()) if not gdf.empty else 0.0
     summary = {
+        "aoi_source": "GADM v4.1 taluks (Chikodi, Athani, Raibag)",
+        "passes_used": passes_used,
         "vv_threshold_db": round(vv_thresh, 3),
         "vh_threshold_db": round(vh_thresh, 3),
         "speckle_kernel_px": ksize,
